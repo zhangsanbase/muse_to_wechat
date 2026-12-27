@@ -18,6 +18,26 @@
 
 ---
 
+## 🧭 工作原理（需要自备服务器）
+
+> **前提**：需要一台**你自己的常在线 Linux 服务器**（VPS、家里常开 Ubuntu/Debian 小主机或 NAS 虚拟机）。  
+> **不要直接装在 Muse 自带的云端 VM 里**——Muse VM 会空闲休眠/回收重启，会导致微信长轮询中断收不到消息，且队列与登录态有丢失风险。
+
+```mermaid
+flowchart LR
+    WX["📱 手机微信 (ClawBot)"] <-->|"iLink 长轮询 / CDN"| SRV
+    subgraph SRV["🖥️ 你的常在线 Linux 服务器 (Ubuntu 24.04 / Debian 12/13)"]
+        BR["muse_to_wechat · systemd 常驻进程"]
+        DB[("SQLite 队列与去重 · 0600 凭据")]
+        API["可选：127.0.0.1:8788 /v1/notify 直推口"]
+        BR --- DB
+        API --> BR
+    end
+    BR <-->|"WebSocket / 自动唤醒"| MUSE["☁️ Meta Muse 云端 VM (按需休眠)"]
+```
+
+---
+
 ## ✨ 功能一览
 
 | 场景 | 能力 |
@@ -33,11 +53,11 @@
 
 ## 🚀 快速部署
 
-> **环境要求**：`Ubuntu 24.04` 或 `Debian 12/13` · `Python 3.11+`（含 `python3-venv`）· `systemd`
+> **环境要求**：一台**自备常在线 Linux 服务器**（`Ubuntu 24.04` 或 `Debian 12/13`）· `Python 3.11+`（含 `python3-venv`）· `systemd`
 
-### 方式一：让 Agent 或 Muse 直接部署（推荐）
+### 方式一：让 Agent 或 Muse 远程部署到你的服务器（推荐）
 
-复制下面这段话，发给有终端 / SSH 权限的 coding agent 或 Muse 即可：
+复制下面这段话，发给有 SSH / 远程终端权限的 coding agent 或 Muse（**指远程装到你自己的 VPS，不是装在 Muse VM 内**）：
 
 ```text
 请在这台 Linux 服务器上部署 https://github.com/zhangsanbase/muse_to_wechat.git 的微信桥（muse-bridge.service）：
