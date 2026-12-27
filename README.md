@@ -24,16 +24,20 @@
 > **不要直接装在 Muse 自带的云端 VM 里**——Muse VM 会空闲休眠/回收重启，会导致微信长轮询中断收不到消息，且队列与登录态有丢失风险。
 
 ```mermaid
-flowchart LR
-    WX["📱 手机微信 (ClawBot)"] <-->|"iLink 长轮询 / CDN"| SRV
+flowchart TB
+    WX["📱 手机微信 · ClawBot"]
     subgraph SRV["🖥️ 你的常在线 Linux 服务器 (Ubuntu 24.04 / Debian 12/13)"]
-        BR["muse_to_wechat · systemd 常驻进程"]
-        DB[("SQLite 队列与去重 · 0600 凭据")]
-        API["可选：127.0.0.1:8788 /v1/notify 直推口"]
-        BR --- DB
+        direction LR
+        DB[("SQLite · 0600 凭据")]
+        BR["muse_to_wechat (systemd)"]
+        API["/v1/notify (可选)"]
+        DB --- BR
         API --> BR
     end
-    BR <-->|"WebSocket / 自动唤醒"| MUSE["☁️ Meta Muse 云端 VM (按需休眠)"]
+    MUSE["☁️ Meta Muse 云端 VM (按需休眠 / 自动唤醒)"]
+
+    WX <-->|"iLink 长轮询 / CDN"| BR
+    BR <-->|"WebSocket"| MUSE
 ```
 
 ---
