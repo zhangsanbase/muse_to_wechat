@@ -2,7 +2,7 @@
 
 此 Beta 面向自己主机上的单用户私聊桥接，不提供公网多租户入口。
 
-发现凭据泄露、跨用户收件或任意路径读取问题时，请使用仓库已启用的 [GitHub 私密漏洞报告](https://github.com/zhangsanbase/muse_to_wechat/security/advisories/new)。不要在公开 issue 上传漏洞利用细节、Cookie、二维码、聊天数据库或 OneBot/CDN 令牌。
+发现凭据泄露、跨用户收件或任意路径读取问题时，请使用仓库已启用的 [GitHub 私密漏洞报告](https://github.com/zhangsanbase/muse_to_wechat/security/advisories/new)。不要在公开 issue 上传漏洞利用细节、Cookie、二维码、聊天数据库或微信/CDN 令牌。
 
 可以公开报告不含敏感数据的症状和错误类别。尚未设立漏洞响应时限或完成独立安全审计。
 

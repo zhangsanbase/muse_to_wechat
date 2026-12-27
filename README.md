@@ -115,30 +115,26 @@ python3 -m venv .venv
 - 微信上下文和发送额度由腾讯控制；长期未交互后的主动发送可能被拒绝。
 - 网络中断时若已开始提交而回执不明，任务会标记为 `unknown`，不会自动重放；请核对 Muse 对话记录。历史补漏窗口有限，不保证超长停机后的完整回补。
 - 默认聚焦单个微信用户私聊；群聊、多用户接入、独立视频不在此版本范围。
-- 本仓库继承自多渠道桥接架构，源码中保留了历史 `feishu` / `qq` 适配器目录（详情见 [飞书](docs/feishu.md)、[QQ](docs/qq.md)），当前主要维护与迭代聚焦微信端。
+- 本仓库已精简为纯微信版（仅保留 `muse_bridge` 与 `muse_weixin_bridge`），移除了飞书与 QQ 适配器；部署路径 `/opt/muse-domestic-bridge` 与服务名 `muse-bridge.service` 保持不变以兼容已有安装。
 
 ---
 
 ## 开发与验证
 
-微信单渠道开发与离线测试（无需飞书 / QQ 依赖）：
-
 ```bash
 python -m pip install '.[weixin,test]'
-python -m pytest tests/weixin tests/public -q
+python -m pytest -q
 python scripts/check_public_tree.py
 ```
 
-如需运行全部渠道测试并构建分发包：
+如需构建分发包：
 
 ```bash
-python -m pip install '.[all,dev]'
-python -m pytest -q
-python scripts/check_public_tree.py
+python -m pip install '.[weixin,dev]'
 python -m build
 ```
 
-测试使用假凭据和假网络，不要求真实账号。GitHub Actions 按渠道验证 Python 3.11、3.12、3.13；历史候选版验证记录见 [验证范围](docs/validation.md)。
+测试使用假凭据和假网络，不要求真实账号。GitHub Actions 验证 Python 3.11、3.12、3.13；历史候选版验证记录见 [验证范围](docs/validation.md)。
 
 ---
 
@@ -149,4 +145,4 @@ python -m build
 - 源自 `muse-domestic-bridge`（Apache-2.0），当前仓库聚焦微信端持续维护。
 - 依赖 `muse-cli`（MIT），参考 Meta Muse Gadget SDK 协议（Apache-2.0）与腾讯 `openclaw-weixin` 协议实现（MIT）。
 - 与 Meta、腾讯及相关上游作者没有官方隶属或背书关系。
-- 仓库不包含任何真实凭据、服务器配置、二维码、聊天数据库或 NapCat/QQ 程序。
+- 仓库不包含任何真实凭据、服务器配置、二维码或聊天数据库。
