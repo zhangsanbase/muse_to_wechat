@@ -3,7 +3,13 @@
 import json
 import re
 import time
-from .approvals import approval_replace_key, is_approval_expired, resolve_option
+from .approvals import (
+    approval_replace_key,
+    format_remaining,
+    is_approval_expired,
+    parse_auto_approve_duration,
+    resolve_option,
+)
 from .state import State
 from .files import filename
 
@@ -163,6 +169,7 @@ class WeixinState(State):
         status_provider=None,
         filter_provider=None,
         notify_provider=None,
+        auto_approve_provider=None,
         help_provider=None,
         on_command=None,
         on_approval_command=None,
@@ -248,6 +255,7 @@ class WeixinState(State):
                                 reply = (
                                     '【Muse 微信桥指令】\n'
                                     '• /status — 查看连接与队列状态\n'
+                                    '• /autoapprove — 查看或开关 Muse 自动审批（/autoapprove on|off [时长]）\n'
                                     '• /notify — 查看或开关外部直推（/notify on|off [来源]）\n'
                                     '• /filter — 查看或开关出站过滤（/filter on|off|reload）\n'
                                     '• /wake — 立即唤醒 Muse VM\n'
@@ -255,6 +263,15 @@ class WeixinState(State):
                                     '支持：文字、引用回复、语音（自动转文字）、图片（单批最多 10 张）、普通文件（≤ 200 MiB）。'
                                 )
                             self._queue_text('help:' + key, user_id, reply)
+                            continue
+                        if cmd.lower() == '/autoapprove' or cmd.lower().startswith('/autoapprove '):
+                            reply, should_wake = self._handle_auto_approve_cmd_locked(
+                                cmd[12:].strip(),
+                                auto_approve_provider,
+                            )
+                            self._queue_text('autoapprove:' + key, user_id, reply)
+                            if should_wake and callable(on_command):
+                                pending_commands.append(('autoapprove_wake', key, user_id))
                             continue
                         if cmd == '/notify' or cmd.startswith('/notify '):
                             reply = self._handle_notify_cmd_locked(cmd[7:].strip(), notify_provider)
@@ -488,6 +505,77 @@ class WeixinState(State):
                 return notify_provider('unmute' if turn_on else 'mute', slug)
             return f'来源 {slug} 直推已恢复。' if turn_on else f'来源 {slug} 直推已静音。'
         return '用法：/notify 查看状态；/notify on|off 开关全部直推；/notify on|off <来源> 开关单个来源。'
+
+    def _auto_approve_status_locked(self, *, default_enabled: bool = False) -> dict:
+        raw = self.get('auto_approve_state')
+        count = int(self.get('auto_approve_count', 0) or 0)
+        if not isinstance(raw, dict):
+            return {'enabled': bool(default_enabled), 'expires_at': None, 'count': count}
+        enabled = bool(raw.get('enabled', False))
+        expires_at = raw.get('expires_at')
+        exp_val = float(expires_at) if isinstance(expires_at, (int, float)) and expires_at > 0 else None
+        if enabled and exp_val is not None and self.clock() >= exp_val:
+            enabled = False
+            exp_val = None
+        return {'enabled': enabled, 'expires_at': exp_val if enabled else None, 'count': count}
+
+    def auto_approve_status(self, *, default_enabled: bool = False) -> dict:
+        with self.lock:
+            return self._auto_approve_status_locked(default_enabled=default_enabled)
+
+    def set_auto_approve(self, enabled: bool, *, expires_at: float | None = None) -> dict:
+        with self.lock, self.db:
+            clean_exp = float(expires_at) if (enabled and expires_at is not None) else None
+            self._put('auto_approve_state', {'enabled': bool(enabled), 'expires_at': clean_exp})
+            return self._auto_approve_status_locked()
+
+    def record_auto_approve(self) -> int:
+        with self.lock, self.db:
+            count = int(self.get('auto_approve_count', 0) or 0) + 1
+            self._put('auto_approve_count', count)
+            return count
+
+    def _handle_auto_approve_cmd_locked(self, raw_arg: str, auto_approve_provider) -> tuple[str, bool]:
+        usage = '用法：/autoapprove 查看状态；/autoapprove on [时长，如 30m/2h] 开启（不填时长则一直保持开启）；/autoapprove off 关闭。'
+        tokens = raw_arg.split()
+        if not tokens or (len(tokens) == 1 and tokens[0].lower() == 'status'):
+            if callable(auto_approve_provider):
+                return auto_approve_provider('status'), False
+            st = self._auto_approve_status_locked()
+            if st['enabled']:
+                rem = format_remaining(int(st['expires_at'] * 1000), int(self.clock() * 1000)) if st['expires_at'] else None
+                suffix = f'（剩余{rem}）' if rem else '（持续有效）'
+                return f'Muse 自动审批：已开启{suffix}。', False
+            return 'Muse 自动审批：已关闭。', False
+        first = tokens[0].lower()
+        if len(tokens) == 1 and first == 'off':
+            self._put('auto_approve_state', {'enabled': False, 'expires_at': None})
+            if callable(auto_approve_provider):
+                return auto_approve_provider('off'), False
+            return 'Muse 自动审批已关闭。', False
+        if first == 'on' and len(tokens) in (1, 2):
+            expires_at = None
+            if len(tokens) == 2:
+                secs = parse_auto_approve_duration(tokens[1])
+                if secs is None:
+                    return '时长格式无效（支持 1m~7d，如 30m、2h、1d），或不填时长一直保持开启。', False
+                expires_at = self.clock() + secs
+            self._put('auto_approve_state', {'enabled': True, 'expires_at': expires_at})
+            if callable(auto_approve_provider):
+                return auto_approve_provider('on'), True
+            rem = format_remaining(int(expires_at * 1000), int(self.clock() * 1000)) if expires_at else None
+            suffix = f'（剩余{rem}）' if rem else '（持续有效）'
+            return f'Muse 自动审批已开启{suffix}。', True
+        if len(tokens) == 1:
+            secs = parse_auto_approve_duration(tokens[0])
+            if secs is not None:
+                expires_at = self.clock() + secs
+                self._put('auto_approve_state', {'enabled': True, 'expires_at': expires_at})
+                if callable(auto_approve_provider):
+                    return auto_approve_provider('on'), True
+                rem = format_remaining(int(expires_at * 1000), int(self.clock() * 1000))
+                return f'Muse 自动审批已开启（剩余{rem}）。', True
+        return usage, False
 
     def _expire_outbox_locked(self, now: float) -> int:
         cursor = self.db.execute(

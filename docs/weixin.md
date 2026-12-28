@@ -29,6 +29,20 @@ python3 -m venv .venv
   - `/approve #1`：查看 `#1` 审批详情；
   - `/approve 1` 或 `/approve #1 1`：显式提交第 1 个选项（也支持 `允许` / `始终` / `拒绝`、`allow` / `always` / `deny`）；
 - 提交前会自动复核审批修订号（`expected_message_revision`）：若审批内容发生变化，桥接会拒绝提交旧决定并把最新内容回传供重新确认；若已在网页/App 端处理或已过期，未发出的提示会自动失效，不会误发。
+- **服务端自动审批（`/autoapprove`）**：支持在微信内随时开关自动审批（默认关闭，开启后默认全部放行、静默提交 `allow_once` 而不打扰微信，状态持久化到 SQLite）：
+  - `/autoapprove`：查看当前自动审批状态、白名单与累计次数；
+  - `/autoapprove on`：开启并**一直保持开启**（也会立即自动处理当前挂起中的待审批项）；
+  - `/autoapprove on 30m`（或 `/autoapprove 2h`）：可选指定时长（`1m~7d`），到期自动关闭；
+  - `/autoapprove off`：关闭自动审批，恢复人工微信确认；
+  - 可在 `config.json` 中配置默认行为与可选域名白名单（`allowlist` 留空或包含 `"*"` 表示默认放行全部；填写具体域名如 `["github.com", "*.google.com"]` 时，仅命中项自动审批，其余照常推微信；`notify: true` 可开启一行式事后简报）：
+
+```json
+"auto_approve": {
+  "enabled": false,
+  "allowlist": ["*"],
+  "notify": false
+}
+```
 
 ## Muse 对话选项卡片与互动卡片（`/pick`）
 

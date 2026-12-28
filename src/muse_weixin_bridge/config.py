@@ -12,7 +12,7 @@ from urllib.parse import urlparse
 
 RESERVED_COMMANDS = frozenset({
     "status", "help", "filter", "wake", "notify", "bind",
-    "approve", "approvals", "pick",
+    "approve", "approvals", "autoapprove", "pick",
     "stop", "cancel", "session", "sessions", "chats", "new", "switch", "chat", "main", "rename",
 })
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
@@ -178,6 +178,42 @@ class CommandConfig:
 
 
 @dataclass(frozen=True)
+class AutoApproveConfig:
+    enabled: bool = False
+    allowlist: tuple[str, ...] = ()
+    notify: bool = False
+
+    @classmethod
+    def from_raw(cls, raw: object) -> "AutoApproveConfig":
+        if raw is None:
+            return cls()
+        if isinstance(raw, bool):
+            return cls(enabled=raw)
+        if not isinstance(raw, dict):
+            raise ConfigurationError("auto_approve_configuration_invalid")
+        enabled = bool(raw.get("enabled", False))
+        notify = bool(raw.get("notify", False))
+        raw_allow = raw.get("allowlist")
+        patterns: list[str] = []
+        if raw_allow is not None:
+            if not isinstance(raw_allow, list) or len(raw_allow) > 256:
+                raise ConfigurationError("auto_approve_allowlist_invalid")
+            seen: set[str] = set()
+            for item in raw_allow:
+                if not isinstance(item, str):
+                    raise ConfigurationError("auto_approve_allowlist_invalid")
+                cleaned = item.strip().lower().rstrip(".")
+                if not cleaned:
+                    continue
+                if any(ch.isspace() for ch in cleaned) or "/" in cleaned or len(cleaned) > 255:
+                    raise ConfigurationError("auto_approve_allowlist_invalid")
+                if cleaned not in seen:
+                    seen.add(cleaned)
+                    patterns.append(cleaned)
+        return cls(enabled=enabled, allowlist=tuple(patterns), notify=notify)
+
+
+@dataclass(frozen=True)
 class Config:
     path: Path
     app_id: str
@@ -188,6 +224,7 @@ class Config:
     outbound_chunk_chars: int = 2500
     format_markdown: bool = True
     approvals_enabled: bool = True
+    auto_approve: AutoApproveConfig = field(default_factory=AutoApproveConfig)
     filter_words_file: Path | None = None
     filter_notice: str = "命中规则，无法显示"
     notify: NotifyConfig = field(default_factory=NotifyConfig)
@@ -209,6 +246,7 @@ class Config:
                 filter_path = resolve("filter_words.txt")
             raw_notice = raw.get("filter_notice", "命中规则，无法显示")
             notice = str(raw_notice).strip() if isinstance(raw_notice, str) and raw_notice.strip() else "命中规则，无法显示"
+            auto_approve = AutoApproveConfig.from_raw(raw.get("auto_approve"))
             notify = NotifyConfig.from_raw(raw.get("notify"))
             raw_commands = raw.get("commands")
             commands: dict[str, CommandConfig] = {}
@@ -229,6 +267,7 @@ class Config:
                 outbound_chunk_chars=int(raw.get("outbound_chunk_chars", 2500)),
                 format_markdown=bool(raw.get("format_markdown", True)),
                 approvals_enabled=bool(raw.get("approvals_enabled", True)),
+                auto_approve=auto_approve,
                 filter_words_file=filter_path,
                 filter_notice=notice,
                 notify=notify,

@@ -5,12 +5,20 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import time
 from typing import Any
+from urllib.parse import urlparse
 
 MAX_DETAIL_ROWS = 5
 MAX_FIELD_CHARS = 300
 MAX_DETAIL_VALUE_CHARS = 180
+
+_HOST_DETAIL_KEYS = frozenset({"host", "domain", "website", "url", "target"})
+_DURATION_RE = re.compile(r"^(\d+)([smhd])$", re.IGNORECASE)
+_DURATION_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+AUTO_APPROVE_MIN_DURATION_SECONDS = 60
+AUTO_APPROVE_MAX_DURATION_SECONDS = 7 * 86400
 
 _ALLOW_ONCE_ALIASES = frozenset({
     "y", "yes", "ok", "allow", "once", "allow_once",
@@ -215,6 +223,7 @@ def approval_row(raw: Any, now_ms: int) -> dict | None:
     return {
         "id": aid,
         "session_id": session_id,
+        "host": host,
         "title": title,
         "action": action,
         "summary": summary,
@@ -329,6 +338,103 @@ def resolve_option(options: list[dict], choice: str) -> dict | None:
             if "deny" in kind or "reject" in kind:
                 return opt
     return None
+
+
+def _normalize_host_value(value: Any) -> str | None:
+    text = _plain(value)
+    if not text:
+        return None
+    parts = text.split()
+    if len(parts) >= 2 and parts[0].isalpha() and parts[0].isupper():
+        text = parts[1]
+    else:
+        text = parts[0]
+    candidate = text if "://" in text else f"https://{text}"
+    try:
+        hostname = urlparse(candidate).hostname
+    except ValueError:
+        return None
+    if not hostname:
+        return None
+    cleaned = hostname.strip().lower().rstrip(".")
+    return cleaned or None
+
+
+def approval_target_host(row: dict) -> str | None:
+    """Extract normalized destination host from an approval row or its detail fields."""
+    if not isinstance(row, dict):
+        return None
+    direct = _normalize_host_value(row.get("host"))
+    if direct:
+        return direct
+    details = row.get("details")
+    if isinstance(details, list):
+        for item in details:
+            if not isinstance(item, dict):
+                continue
+            label = _plain(item.get("label")).lower()
+            if label in _HOST_DETAIL_KEYS:
+                found = _normalize_host_value(item.get("value"))
+                if found:
+                    return found
+    return None
+
+
+def matches_auto_approve_allowlist(row: dict, allowlist: tuple[str, ...] | list[str]) -> bool:
+    """Return True when row matches the auto-approve allowlist (empty or '*' allows all)."""
+    if not allowlist:
+        return True
+    normalized = [str(p).strip().lower().rstrip(".") for p in allowlist if isinstance(p, str) and p.strip()]
+    if not normalized or "*" in normalized:
+        return True
+    host = approval_target_host(row)
+    if not host:
+        return False
+    for pattern in normalized:
+        if pattern.startswith("*."):
+            suffix = pattern[2:]
+            if suffix and (host == suffix or host.endswith("." + suffix)):
+                return True
+        elif pattern.startswith("."):
+            suffix = pattern[1:]
+            if suffix and (host == suffix or host.endswith("." + suffix)):
+                return True
+        elif host == pattern:
+            return True
+    return False
+
+
+def select_auto_approve_option(options: list[dict]) -> dict | None:
+    """Pick the safest allow option (preferring allow_once) for automatic approval."""
+    if not isinstance(options, list) or not options:
+        return None
+    for opt in options:
+        if isinstance(opt, dict) and opt.get("kind") == "allow_once":
+            return opt
+    for opt in options:
+        if isinstance(opt, dict):
+            kind = str(opt.get("kind", "")).lower()
+            if kind.startswith("allow") and "always" not in kind:
+                return opt
+    for opt in options:
+        if isinstance(opt, dict) and str(opt.get("kind", "")).lower().startswith("allow"):
+            return opt
+    return None
+
+
+def parse_auto_approve_duration(token: str) -> int | None:
+    """Parse an optional auto-approve duration like '30m', '2h', '1d' into seconds."""
+    if not isinstance(token, str):
+        return None
+    match = _DURATION_RE.fullmatch(token.strip())
+    if not match:
+        return None
+    amount = int(match.group(1))
+    unit = match.group(2).lower()
+    seconds = amount * _DURATION_UNITS[unit]
+    if not AUTO_APPROVE_MIN_DURATION_SECONDS <= seconds <= AUTO_APPROVE_MAX_DURATION_SECONDS:
+        return None
+    return seconds
 
 
 def format_option_label(option: dict) -> str:

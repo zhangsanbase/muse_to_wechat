@@ -11,10 +11,14 @@ import uuid
 from .approvals import (
     approval_dedup_key,
     approval_replace_key,
+    approval_target_host,
     format_approval_list,
     format_approval_prompt,
     format_option_label,
+    format_remaining,
+    matches_auto_approve_allowlist,
     resolve_option,
+    select_auto_approve_option,
 )
 from .bridge import Bridge
 from .commands import CommandError, execute_external_command
@@ -28,6 +32,7 @@ from .transport import ChannelError
 from .widgets import format_option_widget_suffix
 
 LOG = logging.getLogger(__name__)
+_NO_REVISION = object()
 
 TYPING_REFRESH_SECONDS = 20.0
 TYPING_MAX_SECONDS = 120.0
@@ -71,6 +76,7 @@ class WeixinBridge(Bridge):
         self._approvals_sync_lock = threading.Lock()
         self._approvals_wake = threading.Event()
         self._approvals_fast_until = 0.0
+        self._auto_approve_failed: dict[str, object] = {}
         self._session_sync_lock = threading.Lock()
         self._session_wake = threading.Event()
         self._session_fast_until = 0.0
@@ -182,6 +188,7 @@ class WeixinBridge(Bridge):
             '• /new [标题] — 新建并切换到独立侧边会话',
             '• /switch <编号|关键词> — 切换会话（/main 切回主聊天，/rename 改标题）',
             '• /approve — 查看或处理 Muse 待审批弹窗（单条待审批时直接回数字 1/2/3 即可）',
+            '• /autoapprove — 查看或开关 Muse 自动审批（/autoapprove on|off [时长]）',
             '• /pick — 查看或选择 Muse 对话选项卡片（直接回数字也可选择）',
             '• /notify — 查看或开关外部直推（/notify on|off [来源]）',
             '• /filter — 查看或开关出站过滤（/filter on|off|reload）',
@@ -198,6 +205,55 @@ class WeixinBridge(Bridge):
                 lines.append(f'• /{name} — {desc}{ask_hint}')
         lines.append('支持：文字、引用回复、语音（自动转文字）、图片（单批最多 10 张）、普通文件（≤ 200 MiB）。')
         return '\n'.join(lines)
+
+    def _auto_approve_cfg(self):
+        return getattr(self.config, 'auto_approve', None)
+
+    def _auto_approve_status(self) -> dict:
+        cfg = self._auto_approve_cfg()
+        default_enabled = bool(cfg.enabled) if cfg is not None else False
+        if hasattr(self.state, 'auto_approve_status'):
+            return self.state.auto_approve_status(default_enabled=default_enabled)
+        return {'enabled': default_enabled, 'expires_at': None, 'count': 0}
+
+    def _auto_approve_enabled(self) -> bool:
+        return bool(self._auto_approve_status()['enabled'])
+
+    def _auto_approve_allowlist(self) -> tuple[str, ...]:
+        cfg = self._auto_approve_cfg()
+        return tuple(cfg.allowlist) if cfg is not None else ()
+
+    def _format_auto_approve_status(self, action: str = 'status') -> str:
+        if not getattr(self.config, 'approvals_enabled', True):
+            return '当前配置已关闭 Muse 审批功能（approvals_enabled=false），自动审批不会生效。'
+        st = self._auto_approve_status()
+        allowlist = self._auto_approve_allowlist()
+        allow_label = '全部放行（默认）' if (not allowlist or '*' in allowlist) else ', '.join(allowlist)
+        cfg = self._auto_approve_cfg()
+        notify_label = '简报通知（自动批准后发一行提示）' if (cfg is not None and cfg.notify) else '静默（直接放行，不打扰微信）'
+        if action == 'on':
+            header = '【Muse 自动审批（已开启）】'
+        elif action == 'off':
+            header = '【Muse 自动审批（已关闭）】'
+        else:
+            header = '【Muse 自动审批】'
+        if st['enabled']:
+            rem = (
+                format_remaining(int(st['expires_at'] * 1000), int(self.state.clock() * 1000))
+                if st['expires_at']
+                else None
+            )
+            state_label = f'已开启（剩余{rem}）' if rem else '已开启（持续有效）'
+        else:
+            state_label = '已关闭'
+        return (
+            f'{header}\n'
+            f'• 状态：{state_label}\n'
+            f'• 白名单：{allow_label}\n'
+            f'• 通知模式：{notify_label}\n'
+            f'• 累计自动批准：{st["count"]} 次\n'
+            f'• 指令：/autoapprove on [时长]｜/autoapprove off'
+        )
 
     def _filter_enabled(self) -> bool:
         return bool(self.state.get('filter_enabled', True))
@@ -293,14 +349,103 @@ class WeixinBridge(Bridge):
             return '【Muse 待审批】内容命中出站过滤规则，请前往 Muse 网页或 App 查看并处理。'
         return text
 
-    def _poll_approvals_once(self, *, notify: bool = True, suppress_ids: set[str] | None = None) -> list[dict]:
+    def _try_auto_approve_rows(self, rows: list[dict], suppressed: set[str]) -> list[dict]:
+        allowlist = self._auto_approve_allowlist()
+        cfg = self._auto_approve_cfg()
+        notify_audit = bool(cfg.notify) if cfg is not None else False
+        remaining: list[dict] = []
+        auto_decided = 0
+        for row in rows:
+            aid = row.get('id')
+            rev = row.get('revision')
+            if not aid or aid in suppressed:
+                remaining.append(row)
+                continue
+            if self._auto_approve_failed.get(aid, _NO_REVISION) == rev:
+                remaining.append(row)
+                continue
+            if not matches_auto_approve_allowlist(row, allowlist):
+                remaining.append(row)
+                continue
+            option = select_auto_approve_option(row.get('options') or [])
+            if option is None:
+                remaining.append(row)
+                continue
+            try:
+                self.muse.decide_approval(row, option, self.stop_event)
+            except (AuthExpired, ApprovalsUnsupported):
+                raise
+            except MuseError as error:
+                if error.http_status == 404:
+                    continue
+                if error.http_status == 409:
+                    self._approvals_fast_until = max(
+                        self._approvals_fast_until,
+                        time.monotonic() + APPROVALS_FAST_WINDOW_SECONDS,
+                    )
+                    LOG.info('weixin_approval_auto_conflict id=%s', aid)
+                    continue
+                self._auto_approve_failed[aid] = rev
+                LOG.warning('weixin_approval_auto_failed code=%s status=%s', error.code, error.http_status)
+                remaining.append(row)
+                continue
+            except Exception as error:
+                self._auto_approve_failed[aid] = rev
+                LOG.warning('weixin_approval_auto_failed type=%s', type(error).__name__)
+                remaining.append(row)
+                continue
+
+            self._auto_approve_failed.pop(aid, None)
+            auto_decided += 1
+            if hasattr(self.state, 'record_auto_approve'):
+                self.state.record_auto_approve()
+            host = approval_target_host(row)
+            LOG.info(
+                'weixin_approval_auto_decided id=%s kind=%s host=%s',
+                aid,
+                option.get('kind'),
+                host or '-',
+            )
+            if notify_audit:
+                title = row.get('title') or row.get('action') or '待审批操作'
+                audit_text = f'【Muse 已自动审批】{title}（{format_option_label(option)}）'
+                if self._filter_enabled() and self.content_filter.matches(audit_text):
+                    audit_text = '【Muse 已自动审批】内容命中出站过滤规则，已在服务端自动放行。'
+                chunks = split_weixin_text(audit_text, self.config.outbound_chunk_chars)
+                self.state.enqueue_notification(
+                    uuid.uuid4().hex,
+                    chunks,
+                    source='muse-approval',
+                    dedup_key=f'auto-{approval_dedup_key(aid, rev)}',
+                )
+        if auto_decided:
+            self._approvals_fast_until = max(
+                self._approvals_fast_until,
+                time.monotonic() + APPROVALS_FAST_WINDOW_SECONDS,
+            )
+            self._start_typing()
+        return remaining
+
+    def _poll_approvals_once(
+        self,
+        *,
+        notify: bool = True,
+        suppress_ids: set[str] | None = None,
+        auto_approve: bool | None = None,
+    ) -> list[dict]:
         with self._approvals_sync_lock:
             rows = self.muse.list_approvals(self.stop_event)
+            active_ids = {r.get('id') for r in rows if isinstance(r, dict) and r.get('id')}
+            for stale_id in [aid for aid in self._auto_approve_failed if aid not in active_ids]:
+                self._auto_approve_failed.pop(stale_id, None)
+            suppressed = suppress_ids or set()
+            run_auto = notify if auto_approve is None else bool(auto_approve)
+            if run_auto and rows and self._auto_approve_enabled() and hasattr(self.muse, 'decide_approval'):
+                rows = self._try_auto_approve_rows(rows, suppressed)
             to_notify, _resolved = self.state.sync_approvals(rows)
             with self.health_lock:
                 self.health['approvals'] = 'pending' if rows else 'idle'
                 self.health['approvals_pending'] = len(rows)
-            suppressed = suppress_ids or set()
             pending_prompts = [(c, r, u) for c, r, u in to_notify if r.get('id') not in suppressed]
             if notify and pending_prompts:
                 self._stop_typing()
@@ -391,14 +536,14 @@ class WeixinBridge(Bridge):
             try:
                 stripped = args.strip()
                 if not stripped or stripped.lower() in ('list', 'ls', 'status', 'refresh'):
-                    self._poll_approvals_once(notify=False)
+                    self._poll_approvals_once(notify=False, auto_approve=False)
                     active = self.state.active_approvals()
                     _reply(format_approval_list(active, now_ms=int(self.state.clock() * 1000)))
                     return
 
                 tokens = stripped.split()
                 if len(tokens) == 1 and tokens[0].startswith('#'):
-                    self._poll_approvals_once(notify=False)
+                    self._poll_approvals_once(notify=False, auto_approve=False)
                     code, row, err = self.state.find_approval(tokens[0])
                     if err or row is None or code is None:
                         _reply(f'未找到编号为 {tokens[0]} 的待审批项，请发送 /approve 查看当前列表。')
@@ -427,7 +572,7 @@ class WeixinBridge(Bridge):
                 # Capture what the user last saw before refreshing so revision drift is caught safely.
                 expected_code, expected_row, expected_err = self.state.find_approval(target)
                 suppress_ids = {expected_row['id']} if expected_row is not None else set()
-                rows = self._poll_approvals_once(notify=True, suppress_ids=suppress_ids)
+                rows = self._poll_approvals_once(notify=True, suppress_ids=suppress_ids, auto_approve=False)
                 now_ms = int(self.state.clock() * 1000)
 
                 if expected_err == 'ambiguous' and target is None:
@@ -891,10 +1036,23 @@ class WeixinBridge(Bridge):
             approval_label = '已关闭'
         elif approvals_status == 'unsupported':
             approval_label = '账号暂不支持'
-        elif approvals_pending > 0:
-            approval_label = f'待处理 {approvals_pending} 项（发 /approve 查看）'
         else:
-            approval_label = '监听中（无待审批）'
+            auto_st = self._auto_approve_status()
+            if auto_st['enabled']:
+                rem = (
+                    format_remaining(int(auto_st['expires_at'] * 1000), int(self.state.clock() * 1000))
+                    if auto_st['expires_at']
+                    else None
+                )
+                auto_tag = f'自动审批已开启·剩余{rem}' if rem else '自动审批已开启'
+            else:
+                auto_tag = ''
+            if approvals_pending > 0:
+                extra = f'｜{auto_tag}' if auto_tag else ''
+                approval_label = f'待处理 {approvals_pending} 项（发 /approve 查看{extra}）'
+            else:
+                extra = f'｜{auto_tag}' if auto_tag else ''
+                approval_label = f'监听中（无待审批{extra}）'
         sess = self.state.active_session() if hasattr(self.state, 'active_session') else {'session_id': None, 'title': '主聊天'}
         session_label = f'{sess["title"]}（发 /main 切回主聊天）' if sess.get('session_id') else '主聊天'
         return (
@@ -912,6 +1070,10 @@ class WeixinBridge(Bridge):
         )
 
     def _handle_command(self, cmd: str, key: str, chat_id: str) -> None:
+        if cmd == 'autoapprove_wake':
+            self._auto_approve_failed.clear()
+            self.wake_approvals_poll(fast=True)
+            return
         if cmd != 'wake':
             return
         with self._wake_lock:
@@ -1031,6 +1193,7 @@ class WeixinBridge(Bridge):
                     status_provider=self._format_status,
                     filter_provider=self._format_filter_status,
                     notify_provider=self._format_notify_status,
+                    auto_approve_provider=self._format_auto_approve_status,
                     help_provider=self._format_help,
                     on_command=self._handle_command,
                     on_approval_command=self._handle_approval_command,
